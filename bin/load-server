@@ -1,0 +1,116 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use RouterBenchmark\Contract\RouterAdapter;
+use RouterBenchmark\RouterRegistry;
+use RouterBenchmark\ScenarioFactory;
+
+require dirname(__DIR__).'/vendor/autoload.php';
+
+$options = getopt('', ['host:', 'port:', 'scenario:', 'help']);
+if (isset($options['help'])) {
+    echo "Usage: php bin/load-server [--host=127.0.0.1] [--port=8080] [--scenario=high-load]\n";
+    exit(0);
+}
+
+$host = (string) ($options['host'] ?? '127.0.0.1');
+$port = max(1, min(65535, (int) ($options['port'] ?? 8080)));
+$scenarioName = (string) ($options['scenario'] ?? 'high-load');
+$scenarios = ScenarioFactory::all();
+if (!isset($scenarios[$scenarioName])) {
+    fwrite(STDERR, "Unknown scenario: {$scenarioName}\n");
+    exit(2);
+}
+
+$scenario = $scenarios[$scenarioName];
+$routers = RouterRegistry::named();
+fwrite(STDOUT, sprintf("Preparing %d routes for %s...\n", count($scenario->routes), implode(', ', array_keys($routers))));
+foreach ($routers as $router) {
+    $router->build($scenario->routes);
+    foreach ($scenario->requests as $request) {
+        if (!$router->match($request->method, $request->path)) {
+            throw new RuntimeException(sprintf('%s failed warm-up for %s %s', $router->name(), $request->method, $request->path));
+        }
+    }
+}
+
+$server = stream_socket_server(
+    sprintf('tcp://%s:%d', $host, $port),
+    $errorCode,
+    $errorMessage,
+    STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+);
+if ($server === false) {
+    fwrite(STDERR, "Unable to start load server: {$errorMessage} ({$errorCode})\n");
+    exit(1);
+}
+
+fwrite(STDOUT, "Load server ready at http://{$host}:{$port} ({$scenarioName})\n");
+while ($connection = @stream_socket_accept($server, -1)) {
+    $requestLine = fgets($connection);
+    if ($requestLine === false) {
+        fclose($connection);
+        continue;
+    }
+    while (($header = fgets($connection)) !== false && trim($header) !== '') {
+        // Consume the remaining request headers.
+    }
+
+    $parts = explode(' ', trim($requestLine));
+    $path = parse_url($parts[1] ?? '/', PHP_URL_PATH) ?: '/';
+    if ($path === '/health') {
+        respond($connection, 200, ['status' => 'ready', 'scenario' => $scenarioName]);
+        continue;
+    }
+
+    if (!preg_match('#^/benchmark/([a-z0-9-]+)$#', $path, $matches) || !isset($routers[$matches[1]])) {
+        respond($connection, 404, ['error' => 'Unknown benchmark endpoint']);
+        continue;
+    }
+
+    /** @var RouterAdapter $router */
+    $router = $routers[$matches[1]];
+    $matched = 0;
+    foreach ($scenario->requests as $request) {
+        $matched += (int) $router->match($request->method, $request->path);
+    }
+
+    $operations = count($scenario->requests);
+    respond(
+        $connection,
+        $matched === $operations ? 200 : 500,
+        [
+            'router' => $matches[1],
+            'scenario' => $scenarioName,
+            'matched' => $matched,
+            'operations' => $operations,
+        ],
+        ['X-Routed-Operations' => (string) $operations],
+    );
+}
+
+/**
+ * Write one JSON response and close its connection.
+ *
+ * @param resource $connection
+ * @param array<string, mixed> $payload
+ * @param array<string, string> $headers
+ */
+function respond($connection, int $status, array $payload, array $headers = []): void
+{
+    $body = json_encode($payload, JSON_THROW_ON_ERROR);
+    $reason = $status === 200 ? 'OK' : ($status === 404 ? 'Not Found' : 'Internal Server Error');
+    $lines = [
+        "HTTP/1.1 {$status} {$reason}",
+        'Content-Type: application/json',
+        'Content-Length: '.strlen($body),
+        'Connection: close',
+    ];
+    foreach ($headers as $name => $value) {
+        $lines[] = $name.': '.$value;
+    }
+    fwrite($connection, implode("\r\n", $lines)."\r\n\r\n".$body);
+    fclose($connection);
+}

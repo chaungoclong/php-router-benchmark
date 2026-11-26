@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if ! command -v k6 >/dev/null 2>&1; then
+    echo "k6 is required: https://grafana.com/docs/k6/latest/set-up/install-k6/" >&2
+    exit 127
+fi
+
+scenario="${SCENARIO:-high-load}"
+host="${LOAD_HOST:-127.0.0.1}"
+port="${LOAD_PORT:-8080}"
+routers="${ROUTERS:-fast-route,symfony,league-route,routir}"
+vus="${VUS:-10}"
+duration="${DURATION:-10s}"
+base_url="http://${host}:${port}"
+
+php bin/load-server --host="${host}" --port="${port}" --scenario="${scenario}" &
+server_pid=$!
+trap 'kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true' EXIT INT TERM
+
+ready=0
+for _attempt in $(seq 1 120); do
+    if curl --fail --silent "${base_url}/health" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 0.25
+done
+
+if [[ "${ready}" -ne 1 ]]; then
+    echo "Load server did not become ready at ${base_url}" >&2
+    exit 1
+fi
+
+for router in ${routers//,/ }; do
+    echo
+    echo "=== ${router} | scenario=${scenario} | vus=${vus} | duration=${duration} ==="
+    k6 run \
+        -e BASE_URL="${base_url}" \
+        -e ROUTER="${router}" \
+        -e VUS="${vus}" \
+        -e DURATION="${duration}" \
+        k6/router-load.js
+done
